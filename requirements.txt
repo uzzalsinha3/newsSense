@@ -81,3 +81,4 @@ huggingface_hub
 sentence-transformers 
 ollama
 langchain-huggingface
+langchain-ollama

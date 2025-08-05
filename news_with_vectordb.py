@@ -11,9 +11,11 @@ from newspaper import Article
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
 from langchain_community.embeddings import OpenAIEmbeddings
+from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain.docstore.document import Document
 from langchain.chains import RetrievalQA
 from langchain_community.chat_models import ChatOpenAI  # Note: import from langchain_community
+from langchain_community.chat_models import ChatOllama
 
 logfire.configure()
 logfire.instrument_openai_agents()
@@ -86,16 +88,15 @@ async def embed_and_store_news(texts: str) -> str:
     if not documents:
         return "No valid news documents to embed."
 
+    splitter = RecursiveCharacterTextSplitter(chunk_size=100, chunk_overlap=10)
+    chunks = splitter.split_documents(documents)  # use chunks here
     # embedding_model = OpenAIEmbeddings(model="text-embedding-3-large")
     embedding_model = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
 
-    vectorstore = FAISS.from_documents(documents, embedding_model)
+    vectorstore = FAISS.from_documents(chunks, embedding_model)
     vectorstore.save_local("faiss_news_db")
-    print(f"uzzal={len(documents)}")
-    print("[DB_AGENT] Embedding and storing news...")
-
-    return f"Embedded and stored {len(documents)} news articles in FAISS."
-
+    print(f"[DB_AGENT] Embedded and stored {len(chunks)} chunks from {len(documents)} documents.")
+    return f"✅ Embedded and stored {len(chunks)} chunks from {len(documents)} articles in FAISS."
 
 db_agent = Agent(
     name="Database Specialist",
@@ -108,39 +109,88 @@ db_agent = Agent(
     # output_type=HotelRecommendation
 )
 
+from agents import function_tool
+
+@function_tool
+def check_fact(claim: str) -> str:
+    """Check whether a claim is true using news database and return justification."""
+
+    # Reload the local FAISS vector store each time the tool is called
+    embedding_model = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
+    
+    try:
+        vectorstore = FAISS.load_local("faiss_news_db", embedding_model)
+    except Exception as e:
+        return f"❌ Failed to load vectorstore: {e}"
+
+    retriever = vectorstore.as_retriever(search_kwargs={"k": 3})
+
+    llm = ChatOllama(model="gemma3", temperature=0.5)
+
+    rag_chain = RetrievalQA.from_chain_type(
+        llm=llm,
+        retriever=retriever,
+        return_source_documents=True
+    )
+
+    result = rag_chain.invoke({"query": claim})
+
+    sources = "\n".join([
+        f"🔗 Source {i+1}: {doc.metadata.get('source', 'Unknown')}" 
+        for i, doc in enumerate(result['source_documents'])
+    ])
+
+    return f"✅ Claim Analysis:\n{result['result']}\n\n📚 Sources:\n{sources or 'No source metadata available'}"
+
+
+fact_checker_agent = Agent(
+    name="Fact Checker",
+    instructions="""
+    You are a fact-checking assistant. A user will give you a statement or question (e.g., "Did Apple acquire OpenAI?").
+    Use the vector database to retrieve relevant information and answer whether the claim is true or false,
+    supported by sources.
+    """,
+    model=OpenAIChatCompletionsModel(model=MODEL_NAME, openai_client=client),
+    tools=[check_fact],
+)
+
+# RAW logic function (callable in your script)
+def detect_intent_logic(query: str) -> str:
+    fact_check_keywords = ["is it true", "did", "was it", "are they", "were", "has", "have"]
+    lowered = query.lower()
+    if any(keyword in lowered for keyword in fact_check_keywords):
+        return "fact_check"
+    return "general"
+
+# TOOL version for the agent (DO NOT call this directly)
+@function_tool
+def detect_intent(query: str) -> str:
+    """Determine if a query is a fact-checking question."""
+    return detect_intent_logic(query)
+
+
+
 
 agent = Agent(
     name="Assistant", 
     instructions="""
-    You are a helpful news assistant and provide detailed news on sports, tech and politics. 
-    After providing news, you must ensure that the news is embedded and stored in the vector database, 
-    which only the database specialist can do.
+    You are a helpful news assistant. You can:
+    - Provide recent news (sports, tech, politics)
+    - Use the `detect_intent` tool to classify user questions
+    - If it's a fact-checking request, hand it off to the Fact Checker
+    - If it's a news request, you can call get_news and then hand off to the database agent
     """,
     model=OpenAIChatCompletionsModel(model=MODEL_NAME, openai_client=client),
-    tools=[get_news],  # Only `get_news`, so embedding tool is not here
-    handoffs=[db_agent],
+    tools=[get_news, detect_intent],  # Added detect_intent
+    handoffs=[db_agent, fact_checker_agent],
 )
 
-# agent = Agent(
-#     name="Assistant", 
-#     instructions="You are a helpful news assistant and provide details news on sports, tech and politics. Finally you will store the news on the vector database. ",
-#     model=OpenAIChatCompletionsModel(model=MODEL_NAME, openai_client=client),
-#     tools=[get_news],
-#     handoffs=[db_agent],
-# )
 
-# def main():
-#     result = Runner.run_sync(agent, "What's happening in the sports world now?")
-#     print(result.final_output)
-
-# if __name__ == "__main__":
-#     main()
 
 async def main():
-    # Example queries to test the system
     queries = [
-          "What's happening in the tech world now?",
-        # "I want to visit Tokyo for a week with a budget of $3000. What activities do you recommend?"
+        "What's happening in the politics in the world now?",
+        "Is it true that Apple acquired OpenAI?",
     ]
     
     for query in queries:
@@ -150,7 +200,9 @@ async def main():
         result = await Runner.run(agent, query)
         
         print("\nFINAL RESPONSE:")
-        print(result.final_output) 
+        print(result.final_output)
+
+
 
 if __name__ == "__main__":
     asyncio.run(main())
